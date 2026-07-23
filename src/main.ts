@@ -165,6 +165,37 @@ function openFile(filePath: string): void {
   }
 }
 
+/**
+ * Pop an out-of-band desktop notification. Used when the login state lapses —
+ * WeChat itself is the dead channel, so we cannot reach the user through it.
+ * Best-effort: silently no-ops if the platform mechanism is unavailable.
+ */
+function notifyDesktop(title: string, message: string): void {
+  const platform = process.platform;
+  try {
+    if (platform === 'win32') {
+      const safe = (v: string) => v.replace(/'/g, "''");
+      const ps = [
+        `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;`,
+        `$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);`,
+        `$x = $t.GetElementsByTagName('text');`,
+        `$x.Item(0).AppendChild($t.CreateTextNode('${safe(title)}')) > $null;`,
+        `$x.Item(1).AppendChild($t.CreateTextNode('${safe(message)}')) > $null;`,
+        `$n = [Windows.UI.Notifications.ToastNotification]::new($t);`,
+        `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('wechat-claude-code').Show($n);`,
+      ].join(' ');
+      spawnSync('powershell', ['-NoProfile', '-Command', ps], { stdio: 'ignore' });
+    } else if (platform === 'darwin') {
+      const safe = (v: string) => v.replace(/"/g, '\\"');
+      spawnSync('osascript', ['-e', `display notification "${safe(message)}" with title "${safe(title)}"`], { stdio: 'ignore' });
+    } else {
+      spawnSync('notify-send', [title, message], { stdio: 'ignore' });
+    }
+  } catch (err) {
+    logger.warn('Desktop notification failed', { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
@@ -314,6 +345,11 @@ async function runDaemon(): Promise<void> {
     onSessionExpired: () => {
       logger.warn('Session expired, will keep retrying...');
       console.error('⚠️ 微信会话已过期，请重新运行 setup 扫码绑定');
+    },
+    onSessionLikelyExpired: () => {
+      logger.warn('Login state likely expired — notifying user out-of-band');
+      console.error('⚠️ 微信登录态可能已失效，收不到新消息。请重新扫码：node dist/main.js setup 然后 npm run daemon -- restart');
+      notifyDesktop('WeChat Claude Code', '微信登录态可能已过期，请重新扫码绑定。');
     },
   };
 
