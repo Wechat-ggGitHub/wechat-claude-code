@@ -9,9 +9,26 @@ const BACKOFF_THRESHOLD = 3;
 const BACKOFF_LONG_MS = 30_000;
 const BACKOFF_SHORT_MS = 3_000;
 
+// Heuristic detection of a silently-lapsed login state.
+//
+// The ilink bot login state can expire without any error code (typically
+// overnight): the token still authenticates and getUpdates keeps returning
+// HTTP 200, but the server stops delivering messages. A/B comparing a valid
+// vs. an expired token showed the only reliable difference in that state:
+//   healthy idle : msgs === []    AND get_updates_buf is a non-empty string
+//   expired      : msgs is ABSENT AND get_updates_buf is empty/missing
+// (ret is undefined in both cases, so ret cannot be used to tell them apart.)
+//
+// We require several consecutive expired-shaped responses before alerting so a
+// one-off network blip never trips it. A genuinely idle-but-healthy session
+// always carries a fresh buf, so quiet nights do not false-positive.
+const EXPIRED_SHAPE_THRESHOLD = 3;
+
 export interface MonitorCallbacks {
   onMessage: (msg: WeixinMessage) => Promise<void>;
   onSessionExpired: () => void;
+  /** Fired once when the login state appears to have silently lapsed. */
+  onSessionLikelyExpired?: () => void;
 }
 
 export function createMonitor(api: WeChatApi, callbacks: MonitorCallbacks) {
@@ -22,6 +39,8 @@ export function createMonitor(api: WeChatApi, callbacks: MonitorCallbacks) {
 
   async function run(): Promise<void> {
     let consecutiveFailures = 0;
+    let expiredShapeStreak = 0;
+    let expiryAlerted = false;
 
     while (!controller.signal.aborted) {
       try {
@@ -42,6 +61,25 @@ export function createMonitor(api: WeChatApi, callbacks: MonitorCallbacks) {
           logger.warn('getUpdates returned error', { ret: resp.ret, retmsg: resp.retmsg });
         }
 
+        // Heuristic login-expiry detection: an expired session returns
+        // neither a msgs field nor a fresh cursor. A healthy poll always
+        // carries one (idle -> msgs:[] + buf; active -> msgs:[...]).
+        const looksExpired = resp.msgs === undefined && !resp.get_updates_buf;
+        if (looksExpired) {
+          expiredShapeStreak++;
+          if (expiredShapeStreak >= EXPIRED_SHAPE_THRESHOLD && !expiryAlerted) {
+            expiryAlerted = true;
+            logger.warn('Login state appears to have silently expired', { consecutive: expiredShapeStreak });
+            try {
+              callbacks.onSessionLikelyExpired?.();
+            } catch (err) {
+              logger.warn('onSessionLikelyExpired handler threw', { error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+        } else {
+          expiredShapeStreak = 0;
+          expiryAlerted = false;
+        }
         // Save the new sync buffer regardless of ret
         if (resp.get_updates_buf) {
           saveSyncBuf(resp.get_updates_buf);
