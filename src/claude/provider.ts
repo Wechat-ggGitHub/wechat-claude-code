@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { writeFileSync, unlinkSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, writeFileSync, unlinkSync, mkdirSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { logger } from '../logger.js';
@@ -27,6 +27,7 @@ export interface QueryOptions {
   onTurnEnd?: (stopReason: string) => Promise<void> | void;
   /** Optional abort controller to cancel the query (e.g. when user sends a new message). */
   abortController?: AbortController;
+  permission?: 'admin' | 'read-only';
 }
 
 export interface QueryResult {
@@ -40,6 +41,29 @@ export interface QueryResult {
 // ---------------------------------------------------------------------------
 
 const TEMP_DIR = join(tmpdir(), 'wechat-claude-code');
+
+export function resolveClaudeExecutable(
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const override = environment.WCC_CLAUDE_PATH?.trim();
+  if (override) return resolve(override);
+  if (platform !== 'win32') return 'claude';
+
+  const pathValue = environment.PATH ?? environment.Path ?? '';
+  for (const rawDirectory of pathValue.split(delimiter)) {
+    const directory = rawDirectory.trim().replace(/^"|"$/g, '');
+    if (!directory) continue;
+    const candidates = [
+      join(directory, 'claude.exe'),
+      join(directory, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'),
+    ];
+    const executable = candidates.find((candidate) => existsSync(candidate));
+    if (executable) return executable;
+  }
+
+  return 'claude.exe';
+}
 
 function saveImageTemp(images: NonNullable<QueryOptions['images']>): string[] {
   mkdirSync(TEMP_DIR, { recursive: true });
@@ -162,6 +186,30 @@ export function handleStreamLine(
 // Core function
 // ---------------------------------------------------------------------------
 
+export function buildClaudeArgs(options: Pick<QueryOptions, 'resume' | 'model' | 'systemPrompt' | 'permission'>): string[] {
+  const args: string[] = [
+    '-p', '-',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ];
+
+  if ((options.permission ?? 'admin') === 'admin') {
+    args.push('--dangerously-skip-permissions');
+  } else {
+    args.push(
+      '--safe-mode',
+      '--permission-mode', 'plan',
+      '--tools', 'Read,Grep,Glob',
+    );
+  }
+
+  if (options.resume) args.push('--resume', options.resume);
+  if (options.model) args.push('--model', options.model);
+  if (options.systemPrompt) args.push('--append-system-prompt', options.systemPrompt);
+  return args;
+}
+
 export async function claudeQuery(options: QueryOptions): Promise<QueryResult> {
   const {
     prompt,
@@ -173,27 +221,20 @@ export async function claudeQuery(options: QueryOptions): Promise<QueryResult> {
     onText,
     onTurnEnd,
     abortController,
+    permission = 'admin',
   } = options;
 
+  const claudeExecutable = resolveClaudeExecutable();
   logger.info("Starting Claude CLI query", {
     cwd,
     model,
     resume: !!resume,
     hasImages: !!images?.length,
+    executable: claudeExecutable,
   });
 
   // Build CLI arguments
-  const args: string[] = [
-    '-p', '-',
-    '--output-format', 'stream-json',
-    '--verbose',
-    '--include-partial-messages',
-    '--dangerously-skip-permissions',
-  ];
-
-  if (resume) args.push('--resume', resume);
-  if (model) args.push('--model', model);
-  if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
+  const args = buildClaudeArgs({ resume, model, systemPrompt, permission });
 
   // Handle images: save to temp files and append paths to prompt
   const tempImagePaths = images?.length ? saveImageTemp(images) : [];
@@ -218,7 +259,7 @@ export async function claudeQuery(options: QueryOptions): Promise<QueryResult> {
     };
 
     try {
-      child = spawn('claude', args, {
+      child = spawn(claudeExecutable, args, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env },

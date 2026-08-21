@@ -1,7 +1,6 @@
 import type { CommandContext, CommandResult } from './router.js';
 import { scanAllSkills, formatSkillList, findSkill, type SkillInfo } from '../claude/skill-scanner.js';
 import { loadConfig, saveConfig } from '../config.js';
-import { DEFAULT_WORKING_DIR } from '../constants.js';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, basename, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -25,7 +24,14 @@ const HELP_TEXT = `可用命令：
 配置：
   /cwd [路径]       查看或切换工作目录
   /model [名称]     查看或切换 Claude 模型
-  /prompt [内容]    查看或设置系统提示词（全局生效）
+  /prompt [内容]    查看或设置系统提示词（当前实例）
+
+Git 审批：
+  /request <需求>   提交修改请求
+  /requests [all]   查看请求（仅管理员）
+  /approve <请求号> 批准并执行（仅管理员）
+  /reject <请求号>  拒绝请求（仅管理员）
+  /recover <请求号> 收口中断审批（仅管理员）
 
 其他：
   /skills [full]    列出已安装的 skill（full 显示描述）
@@ -84,6 +90,8 @@ export function handleStatus(ctx: CommandContext): CommandResult {
   const lines = [
     '📊 会话状态',
     '',
+    `实例: ${ctx.instance.id}`,
+    `角色: ${ctx.instance.role}`,
     `工作目录: ${s.workingDirectory}`,
     `模型: ${s.model ?? '默认'}`,
     `会话ID: ${s.sdkSessionId ?? '无'}`,
@@ -125,7 +133,7 @@ export function handleHistory(ctx: CommandContext, args: string): CommandResult 
 /** 完全重置会话（包括工作目录等设置） */
 export function handleReset(ctx: CommandContext): CommandResult {
   const newSession = ctx.clearSession();
-  newSession.workingDirectory = DEFAULT_WORKING_DIR;
+  newSession.workingDirectory = loadConfig().workingDirectory;
   Object.assign(ctx.session, newSession);
   return { reply: '✅ 会话已完全重置，所有设置恢复默认。', handled: true };
 }
